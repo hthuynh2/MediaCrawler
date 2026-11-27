@@ -41,6 +41,15 @@ from .help import *
 
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
+    # Endpoints guarded by Douyin's Argus anti-bot layer, which requires a
+    # ``timestamp`` + ``x-secsdk-web-signature`` query pair that only the
+    # site's own JS (hooked ``window.fetch``) can produce. Requests to these
+    # URIs are issued from inside the browser page instead of via httpx.
+    PAGE_FETCH_URIS = {"/aweme/v1/web/aweme/post/", "/aweme/v1/web/aweme/detail/"}
+    ARGUS_BLOCK_MARKER = "Blocked by ArgusSecurityPlugin"
+    # Query keys the site's hooked fetch appends on its own; sending them
+    # ourselves (with different values) makes the signature check fail.
+    PAGE_FETCH_MANAGED_KEYS = {"a_bogus", "verifyFp", "fp", "uifid", "timestamp", "x-secsdk-web-signature"}
 
     def __init__(
         self,
@@ -65,6 +74,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         ]
         self.playwright_page = playwright_page
         self.cookie_dict = cookie_dict
+        self._sync_uifid_header()
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
 
@@ -135,13 +145,49 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         except Exception as e:
             raise DataFetchError(f"{e}, {response.text}")
 
+    async def _page_fetch(self, uri: str, params: Dict) -> Dict:
+        """Issue a GET from inside the Douyin page via its hooked ``window.fetch``.
+
+        The site's security SDK patches ``fetch``/XHR and appends ``uifid``,
+        ``timestamp``, ``x-secsdk-web-signature``, ``verifyFp``/``fp`` and
+        ``a_bogus`` itself, so the query must NOT already carry any of those
+        or the signature check fails with ``Sign Invalid``.
+        """
+        if self.playwright_page is None:
+            raise DataFetchError(f"page fetch requested for {uri} but no playwright page is attached")
+        clean_params = {k: v for k, v in params.items() if k not in self.PAGE_FETCH_MANAGED_KEYS and v is not None}
+        url = f"{self._host}{uri}?{urllib.parse.urlencode(clean_params)}"
+        result = await self.playwright_page.evaluate(
+            """async (u) => {
+                const r = await fetch(u, { credentials: 'include' });
+                const t = await r.text();
+                return { status: r.status, body: t };
+            }""",
+            url,
+        )
+        body = result.get("body", "")
+        try:
+            return json.loads(body)
+        except Exception as e:
+            raise DataFetchError(f"page fetch {uri} failed (HTTP {result.get('status')}): {e}, {body[:300]}")
+
     async def get(self, uri: str, params: Optional[Dict] = None, headers: Optional[Dict] = None):
         """
         GET请求
         """
         await self.__process_req_params(uri, params, headers)
         headers = headers or self.headers
-        return await self.request(method="GET", url=f"{self._host}{uri}", params=params, headers=headers)
+        if uri in self.PAGE_FETCH_URIS and params:
+            return await self._page_fetch(uri, params)
+        try:
+            return await self.request(method="GET", url=f"{self._host}{uri}", params=params, headers=headers)
+        except DataFetchError as e:
+            if self.ARGUS_BLOCK_MARKER not in str(e) or not params:
+                raise
+            utils.logger.warning(f"[DouYinClient.get] {uri} blocked by Argus ({str(e)[-60:].strip()}); retrying via in-page fetch")
+            res = await self._page_fetch(uri, params)
+            self.PAGE_FETCH_URIS.add(uri)
+            return res
 
     async def post(self, uri: str, data: dict, headers: Optional[Dict] = None):
         await self.__process_req_params(uri, data, headers)
@@ -168,6 +214,20 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         )
         self.headers["Cookie"] = cookie_str
         self.cookie_dict = cookie_dict
+        self._sync_uifid_header()
+
+    def _sync_uifid_header(self):
+        """Mirror the UIFID cookie into the ``uifid`` request header.
+
+        Douyin's Argus anti-bot layer rejects some web endpoints (e.g.
+        ``/aweme/v1/web/aweme/post/``) with ``Uifid Not Found`` when the
+        header is absent, even though the cookie is present.
+        """
+        uifid = self.cookie_dict.get("UIFID") or self.cookie_dict.get("UIFID_TEMP")
+        if uifid:
+            self.headers["uifid"] = uifid
+        else:
+            self.headers.pop("uifid", None)
 
     async def search_info_by_keyword(
         self,
@@ -329,8 +389,6 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             "max_cursor": max_cursor,
             "locate_query": "false",
             "publish_video_strategy_type": 2,
-            'verifyFp': 'verify_mn4qarnm_sCfhL8j9_BVGX_4lTE_9Nwf_CBVP2ctUEvpi',
-            'fp': 'verify_mn4qarnm_sCfhL8j9_BVGX_4lTE_9Nwf_CBVP2ctUEvpi'
         }
         return await self.get(uri, params)
 
