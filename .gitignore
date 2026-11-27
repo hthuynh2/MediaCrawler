@@ -121,6 +121,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env*
+!.env.example
 .venv
 env/
 venv/
@@ -166,7 +168,7 @@ cython_debug/
 /browser_data/
 /data/
 
-*/.DS_Store
+.DS_Store
 .vscode
 /node_modules
 docs/.vitepress/cache
@@ -183,3 +185,10 @@ database/*.db
 # Exported login cookies (contain account session tokens — never commit)
 *_cookies.json
 bilibili_cookies.json
+
+# Crawl worker output
+customized_scripts/crawl_worker/tmp_data/
+
+# Editor / AI tool local files
+.specstory/
+.cursorindexingignore
